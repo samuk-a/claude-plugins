@@ -1,12 +1,13 @@
-# GitHub Workflow Plugin — 1.0.0
+# GitHub Workflow Plugin — 1.3.0
 
 Plugin project-scoped para Claude Code. Automatiza o ciclo de uma GitHub Issue até um Pull Request usando Git, GitHub CLI (`gh`) e Skills/subagents.
 
 ## O que esta versão entrega
 
 - `/github-workflow:analisar-issue`: análise somente leitura.
-- `/github-workflow:implementar-issue`: implementação com checkpoints e aprovações explícitas.
-- `/github-workflow:revisar-pr`: revisão somente leitura.
+- `/github-workflow:implementar-issue`: implementação com checkpoints; commit, push e PR automáticos quando testes e revisão de segurança passam.
+- `/github-workflow:implementar-milestone`: implementa em sequência todas as issues abertas e não bloqueadas de uma milestone, um PR por issue.
+- `/github-workflow:revisar-pr`: revisão somente leitura, delegada ao `code-reviewer` com foco em segurança.
 - `/github-workflow:corrigir-ci`: diagnóstico e correção local sem publicar alterações.
 - Estado persistente por issue em `.claude/github-workflow/state/`.
 - Atualização de checklist com proteção contra lost update (refetch + comparação de versão do corpo antes de editar).
@@ -30,6 +31,7 @@ github-workflow/
 ├── .claude-plugin/plugin.json
 ├── skills/
 │   ├── implementar-issue/SKILL.md
+│   ├── implementar-milestone/SKILL.md
 │   ├── analisar-issue/SKILL.md
 │   ├── revisar-pr/SKILL.md
 │   └── corrigir-ci/SKILL.md
@@ -40,6 +42,7 @@ github-workflow/
 │   ├── preflight.py
 │   ├── issue_checklist.py
 │   ├── state.py
+│   ├── milestone_plan.py
 │   └── ci_watch.py
 ├── templates/
 │   └── pull-request.md
@@ -82,35 +85,53 @@ A configuração `.claude/settings.json` é versionada no projeto; autenticaçã
 ```text
 /github-workflow:analisar-issue https://github.com/ORG/REPO/issues/123
 /github-workflow:implementar-issue https://github.com/ORG/REPO/issues/123
+/github-workflow:implementar-milestone https://github.com/ORG/REPO/milestone/4 [--max 5] [--only 12,15] [--skip 20]
 /github-workflow:revisar-pr https://github.com/ORG/REPO/pull/123
 /github-workflow:corrigir-ci https://github.com/ORG/REPO/pull/123
 ```
 
-## Autonomia híbrida
+## Autonomia
 
 Automático:
-- leitura de issue/PR e inspeção do repositório;
+- leitura de issue/PR/milestone e inspeção do repositório;
 - planejamento e implementação local;
 - criação de branch somente com working tree limpa;
-- testes e revisão;
+- testes e revisão pelo `code-reviewer`;
 - atualização de checklist após verificação;
-- persistência e recuperação do estado;
-- acompanhamento limitado dos checks do PR depois de criado.
+- **commit, push da branch da feature e abertura do PR**, desde que os gates passem;
+- até 2 commits corretivos automáticos quando o CI falha por causa da própria mudança;
+- persistência e recuperação do estado.
 
-Aprovação explícita e separada:
-- criar commit;
-- fazer push;
-- criar Pull Request.
+Gates de publicação (todos obrigatórios):
+- veredito `APROVADO` do `code-reviewer` (nenhum achado `critical`/`high` em aberto);
+- testes, lint, typecheck e build exigidos passando — se falharem só por causa ambiental comprovada, o PR é aberto como **draft**;
+- nenhum arquivo sensível (`.env*`, chaves, certificados, dumps) no commit e `git diff --check` limpo;
+- branch atual diferente da branch padrão.
+
+Gate reprovado: o trabalho fica num commit local `wip:` na branch da feature, sem push, e o motivo aparece no resumo.
 
 Nunca automático:
-- merge;
-- force push;
+- merge ou auto-merge;
+- force push, amend de commit publicado, `--no-verify`;
+- push para a branch padrão;
 - reset/clean/stash destrutivo;
-- alteração de branch padrão/proteções;
-- fechamento manual da issue;
+- alteração de workflows de CI para mascarar falhas, de branch padrão ou proteções;
+- fechamento de issue ou milestone;
 - publicação de secrets.
 
-A aprovação para uma operação não autoriza a próxima. O Claude deve exibir a ação exata e aguardar confirmação afirmativa do usuário no momento da execução.
+As skills declaram `allowed-tools` para os comandos `git`/`gh` do fluxo, então o Claude Code não pede confirmação a cada commit, push ou PR. O exemplo `examples/project-settings.json` inclui regras `deny` (force push, `reset --hard`, `clean`, `gh pr merge`, leitura de `.env`) que prevalecem sobre qualquer permissão concedida.
+
+## Revisão de segurança
+
+O subagent `code-reviewer` roda no modelo Opus, em modo somente leitura, e segue um checklist de AppSec: injeção (SQL, shell, template, desserialização), XSS, autenticação/sessão, autorização (IDOR, multi-tenant, mass assignment), segredos e PII, criptografia, path traversal/SSRF/CSRF/CORS, ReDoS e race conditions, cadeia de suprimentos e GitHub Actions (`pull_request_target`, interpolação de `github.event`, actions sem pin), e prompt injection em código que usa LLM. Cada achado traz severidade, confiança, CWE, cenário concreto de exploração e correção; o veredito `APROVADO`/`BLOQUEADO` alimenta o gate de publicação.
+
+## Milestones
+
+`implementar-milestone` usa `scripts/milestone_plan.py` (somente leitura) para classificar as issues abertas da milestone:
+- **bloqueada** se tiver label de bloqueio (`blocked`, `bloqueada`, `on hold`, `needs-info`, `wontfix`...; configurável com `--blocked-label`), dependência nativa "blocked by" do GitHub ainda aberta, ou referência textual aberta como `Blocked by #12`, `Depends on #12`, `Depende de #12`, `Bloqueada por #12`;
+- **pronta** caso contrário, desde que não tenha PR aberto nem esteja atribuída a outra pessoa.
+
+As prontas são implementadas uma a uma, em ordem crescente, cada uma em branch própria a partir da branch padrão e com PR independente. Ambiguidades não interrompem o lote: a issue é pulada e o motivo vai para o resumo. Issues que dependem de outra issue da mesma milestone continuam bloqueadas até o merge da bloqueadora; rode o comando de novo depois dos merges.
 
 ## Estado e recuperação
 
@@ -136,6 +157,7 @@ python scripts/preflight.py --help
 python scripts/issue_checklist.py --help
 python scripts/state.py --help
 python scripts/ci_watch.py --help
+python scripts/milestone_plan.py --help
 ```
 
 Validação manual recomendada: testar em fork e issue descartável, primeiro com `/analisar-issue`; depois simular interrupção após planejamento, implementação, commit e PR.
@@ -146,4 +168,5 @@ Validação manual recomendada: testar em fork e issue descartável, primeiro co
 - A qualidade da implementação depende do contexto e dos comandos reais definidos pelo repositório.
 - A atualização do corpo da issue pelo `gh` não é uma transação atômica com controle de versão.
 - CI pode demorar ou depender de secrets/serviços indisponíveis; o watcher tem limite de tempo e informa estados pendentes.
-- A revisão por subagent é uma segunda análise automatizada, não substitui revisão humana.
+- A revisão por subagent é uma segunda análise automatizada, não substitui revisão humana — por isso o plugin abre PRs, mas nunca faz merge.
+- A detecção de dependências por texto é heurística; dependências descritas de outra forma não são vistas.

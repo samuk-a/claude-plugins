@@ -16,6 +16,10 @@
 |---|---|
 | `...` | Passou/Falhou/Não executado |
 
+## Revisão automatizada (segurança e correção)
+
+<!-- Veredito do code-reviewer, áreas de risco tocadas, achados e como foram resolvidos -->
+
 ## Riscos e limitações
 
 <!-- Limitações conhecidas -->
